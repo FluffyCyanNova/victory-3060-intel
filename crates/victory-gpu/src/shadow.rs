@@ -26,6 +26,13 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    /// [`land_echo`]: title memory's pages of 4 KiB (from the one `start`
+    /// lies in on), a bit each, that a landing of what shaders wrote put
+    /// bytes into through a watched write since a refresh last looked at
+    /// them ([`Shadow::take_landed`]); empty until then.
+    landings: Mutex<Vec<u64>>,
+    /// Whether any is.
+    landing: std::sync::atomic::AtomicBool,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -2261,6 +2268,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            landings: Mutex::default(),
+            landing: Default::default(),
             buffer,
             data,
             gpu,
@@ -3046,14 +3055,89 @@ impl Shadow {
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                bytes += self.copy_or_landed((first * PAGE).max(from), (page * PAGE).min(to));
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy_or_landed((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
         }
         bytes
+    }
+
+    /// What a landing put into title memory through a watched write, at
+    /// offsets `[from, to)` ([`land_echo`]).
+    fn note_landing(&self, from: usize, to: usize) {
+        if !land_echo() || from >= to {
+            return;
+        }
+        let first = self.start as usize / KERNEL_PAGE;
+        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        if bits.is_empty() {
+            let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
+            bits.resize(all.div_ceil(64), 0);
+        }
+        for page in pages {
+            if let Some(word) = bits.get_mut(page / 64) {
+                *word |= 1 << (page % 64);
+            }
+        }
+        self.landing.store(true, Ordering::Release);
+    }
+
+    /// [`Shadow::copy`] of title memory `[from, to)` (addresses), except
+    /// that where a landing was noted the 4 KiB pages that title memory and
+    /// the CPU's side hold alike are left as they are and nothing of them is
+    /// sent up ([`land_echo`]). Same window as the copy it stands for: the
+    /// refresh leaves every range shaders are writing alone, and the
+    /// landings that write the CPU's side do so under the snapshot's lock
+    /// in such ranges only.
+    fn take_landed(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let runs = {
+            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            landed_runs(&mut bits, start / KERNEL_PAGE, from, to)
+        };
+        let mut title = Vec::new();
+        for (a, b, noted) in runs {
+            if !noted {
+                self.copy(a, b);
+                continue;
+            }
+            title.resize(b - a, 0);
+            // (Pages that are not there read as zeros.)
+            crate::host::copy_mapped(title.as_mut_ptr(), a as *const u8, b - a, false);
+            // SAFETY: inside the mapping of the copy's CPU side (cut to the
+            // buffer above), which nothing else writes there now: no
+            // shader's range holds it, and the parts of a refresh lie apart.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(a - start), b - a) };
+            for (at, n, alike) in echo_pages(a, &title, held) {
+                if alike {
+                    ECHO[0].fetch_add(n as u64, Ordering::Relaxed);
+                } else {
+                    ECHO[1].fetch_add(n as u64, Ordering::Relaxed);
+                    held[at - a..at - a + n].copy_from_slice(&title[at - a..at - a + n]);
+                    self.changed(at - start, at + n - start);
+                    self.card_changed(at - start, at + n - start);
+                }
+            }
+        }
+        to - from
+    }
+
+    /// [`Shadow::copy`], or [`Shadow::take_landed`] for a copy in the card's
+    /// memory a landing was noted in.
+    fn copy_or_landed(&self, from: usize, to: usize) -> usize {
+        if self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() {
+            self.take_landed(from, to)
+        } else {
+            self.copy(from, to)
+        }
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -3218,6 +3302,7 @@ impl Shadow {
                     crate::watch::writing(start + at, n);
                     merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
                     crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                    self.note_landing(at, at + n);
                 }
                 written = n;
             }
@@ -3304,7 +3389,117 @@ impl Shadow {
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+        self.note_landing(at, at + n);
         n
+    }
+}
+
+/// The kernel's page.
+const KERNEL_PAGE: usize = 4096;
+
+/// Whether a refresh of a copy in the card's memory looks if what counts as
+/// written is only what a landing put there, and then sends nothing of it up
+/// (`VICTORY_LAND_ECHO=1`; off by default: it copies and sends it, as before).
+/// After VIctory-NVIDIA e162982e / 9c414454 (on by default there).
+///
+/// What shaders wrote comes down, goes into title memory and into the CPU's
+/// side of the copy alike. In memory the kernel watches that is a write like
+/// any other, and the next refresh copied those pages and sent them up again
+/// (theirs: 14.4 MB a frame of one copy of 90 MB in the dorm). Only pages a
+/// landing was noted in are compared, 4 KiB at a time: a page that is not
+/// the same goes up whole, as before, and so does every other.
+pub(crate) fn land_echo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ECHO").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: bytes found to be a landing's alone (not
+/// sent), and bytes a landing was noted in that the title wrote too (sent).
+pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line, with [`land_echo`]: [`ECHO`] per frame.
+pub(crate) fn echo_line(frames: f64) {
+    if !land_echo() {
+        return;
+    }
+    let [kept, sent] = [0, 1].map(|i| ECHO[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    tracing::info!(
+        "pages a landing wrote, per frame (VICTORY_LAND_ECHO=1): {kept:.2} MB alike and not sent up again, {sent:.2} MB written by the title too and sent"
+    );
+}
+
+/// [`Shadow::take_landed`]'s runs of `[from, to)` (addresses), 64 KiB at
+/// most each: (from, to, whether a landing was noted in its 4 KiB
+/// pages). `bits` (a bit per 4 KiB page from page `first` on) loses the
+/// bits of the pages looked at whole; a page looked at in part keeps it.
+fn landed_runs(bits: &mut [u64], first: usize, from: usize, to: usize) -> Vec<(usize, usize, bool)> {
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut at = from;
+    while at < to {
+        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+        let page = at / KERNEL_PAGE - first;
+        let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+        if noted && next - at == KERNEL_PAGE {
+            bits[page / 64] &= !(1 << (page % 64));
+        }
+        match runs.last_mut() {
+            Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+            _ => runs.push((at, next, noted)),
+        }
+        at = next;
+    }
+    runs
+}
+
+/// `title` and `held` (both from address `from` on) by 4 KiB page of
+/// title memory: (address, bytes, whether they are alike).
+fn echo_pages(from: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    let to = from + title.len().min(held.len());
+    while at < to {
+        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+        let (a, b) = (at - from, next - from);
+        out.push((at, next - at, title[a..b] == held[a..b]));
+        at = next;
+    }
+    out
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::{KERNEL_PAGE, PAGE, echo_pages, landed_runs};
+
+    /// Pages a landing was noted in are looked at alike or not, 4 KiB at a
+    /// time; a page looked at whole loses its note, one looked at in part
+    /// keeps it; a run is 64 KiB at most.
+    #[test]
+    fn what_a_landing_wrote_is_not_sent_up_again() {
+        const K: usize = KERNEL_PAGE;
+        let base = 16 * PAGE;
+        let first = base / K;
+        // Pages 1, 2, 3 noted.
+        let mut bits = vec![0b1110u64];
+        let runs = landed_runs(&mut bits, first, base, base + 6 * K);
+        assert_eq!(runs, [(base, base + K, false), (base + K, base + 4 * K, true), (base + 4 * K, base + 6 * K, false)]);
+        assert_eq!(bits[0], 0);
+        // Looked at in part: the note stays for the next look.
+        let mut bits = vec![0b1000u64];
+        let runs = landed_runs(&mut bits, first, base + 3 * K, base + 3 * K + 100);
+        assert_eq!(runs, [(base + 3 * K, base + 3 * K + 100, true)]);
+        assert_eq!(bits[0], 0b1000);
+        landed_runs(&mut bits, first, base + 3 * K, base + 4 * K);
+        assert_eq!(bits[0], 0);
+        // A run is 64 KiB at most.
+        let mut bits = vec![u64::MAX; 2];
+        let runs = landed_runs(&mut bits, first, base, base + PAGE + K);
+        assert_eq!(runs, [(base, base + PAGE, true), (base + PAGE, base + PAGE + K, true)]);
+        // Alike by 4 KiB page: only the page the title wrote too differs.
+        let title = vec![7u8; 3 * K];
+        let mut held = title.clone();
+        held[K + 9] = 8;
+        let pages = echo_pages(base, &title, &held);
+        assert_eq!(pages, [(base, K, true), (base + K, K, false), (base + 2 * K, K, true)]);
     }
 }
 

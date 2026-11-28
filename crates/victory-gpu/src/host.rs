@@ -2474,6 +2474,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let at = written.partition_point(|r| r.1 <= src);
+                                let range = written.get(at).map_or(0, |r| r.1 - r.0);
+                                LANDING_US[6].fetch_add(1, Ordering::Relaxed);
+                                LANDING_US[7].fetch_add(len as u64, Ordering::Relaxed);
+                                LANDING_US[8].fetch_add(range as u64, Ordering::Relaxed);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2840,9 +2848,13 @@ fn relay_hand_back(back: &[Declared]) {
     let found = crate::shadow::find_all(&work);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    let merging = std::time::Instant::now();
     let (mut now, mut title) = (Vec::new(), Vec::new());
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let mut written = 0;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::BackDiffer, found.len() as u64);
         for (at, n) in found {
             written += shadow.relay_merge(at, n, &mut now, &mut title);
         }
@@ -2851,6 +2863,60 @@ fn relay_hand_back(back: &[Declared]) {
         crate::copystat::compared(*from, to - from, written);
         let _ = (from, to);
     }
+    // The relay's merge counted as the other paths count theirs ("putting
+    // them back" in the frame account).
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::BackSyncUs, merging.elapsed().as_micros() as u64);
+}
+
+/// Diagnostics: where a landing of the relay's thread goes, per frame, in
+/// microseconds: copies in the card's memory (fetch and merge), gathering
+/// the flights' declared ranges, the copies in the PC's memory (looked
+/// through and merged), closing the ranges, read-backs + bottom-of-pipe
+/// writes + signals, the device's messages. Then: fills of upload memory
+/// that settled for title memory read, their bytes, and the bytes of the
+/// written range each touched ([`blocked_by`]).
+#[cfg(feature = "diagnostics")]
+static LANDING_US: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Times the steps of one landing into [`LANDING_US`].
+#[cfg(feature = "diagnostics")]
+struct LandingSplit(std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl LandingSplit {
+    fn new() -> Self {
+        LandingSplit(std::time::Instant::now())
+    }
+
+    /// Step `i` ends now; the next begins.
+    fn mark(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        LANDING_US[i].fetch_add(now.duration_since(self.0).as_micros() as u64, Ordering::Relaxed);
+        self.0 = now;
+    }
+}
+
+/// For the frame-rate line: [`LANDING_US`] per frame since the last one.
+#[cfg(feature = "diagnostics")]
+fn landing_line(frames: f64) {
+    let l: Vec<f64> = LANDING_US.iter().map(|l| l.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let fills = l[6].max(f64::MIN_POSITIVE);
+    tracing::info!(
+        "the relay's landings per frame: copies in the card's memory {:.1} ms, gathering declared ranges {:.1} ms, \
+         copies in the PC's memory {:.1} ms, closing ranges {:.1} ms, read-backs, writes and signals {:.1} ms, \
+         device messages {:.1} ms; fills that settled for title memory read {:.1}, on average {:.0} KiB each, \
+         touching a written range of {:.0} MiB on average",
+        l[0] / 1e3,
+        l[1] / 1e3,
+        l[2] / 1e3,
+        l[3] / 1e3,
+        l[4] / 1e3,
+        l[5] / 1e3,
+        l[6],
+        l[7] / fills / 1024.0,
+        l[8] / fills / 1048576.0
+    );
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
@@ -2917,6 +2983,8 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        #[cfg(feature = "diagnostics")]
+        landing_line(frames);
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -4162,6 +4230,8 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut split = LandingSplit::new();
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -4184,6 +4254,8 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
+                #[cfg(feature = "diagnostics")]
+                split.mark(0);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -4199,7 +4271,11 @@ impl Host {
                         }
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                split.mark(1);
                 relay_hand_back(&back);
+                #[cfg(feature = "diagnostics")]
+                split.mark(2);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -4207,6 +4283,8 @@ impl Host {
                         shadow.copy_back_done(ranges);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                split.mark(3);
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
@@ -4235,7 +4313,11 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             bury(last);
         }
+        #[cfg(feature = "diagnostics")]
+        split.mark(4);
         self.log_messages();
+        #[cfg(feature = "diagnostics")]
+        split.mark(5);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
@@ -6608,6 +6690,7 @@ impl Meter {
         crate::descriptor::host::refused_line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        crate::shadow::echo_line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {

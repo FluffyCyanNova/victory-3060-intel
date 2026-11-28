@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VIctory contributor <contributor@users.noreply.invalid>
+Date: Sat, 28 Nov 2026 19:14:25 +0800
+Subject: [PATCH 2/2] GPU: the pressure sweep logs one line per pass and counts
+ what it freed in the last second as freed
+
+Copies let go wait for the submissions in flight, so the card's figure lags;
+without this the next passes would take the rest of the idle copies.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/resource.rs | 36 +++++++++++++++++++++++++-----
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 6ae7264ed..11241f841 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1899,11 +1899,20 @@ pub(crate) fn let_go_idle() {
+     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+     let all = textures();
+     // With the switch and a byte target: only the oldest idle copies that
+-    // free it (`sweep_target`); the pass below checks each again.
+-    let chosen: Option<std::collections::HashSet<usize>> = sweep_pressure_only()
+-        .then(|| sweep_target(memory))
+-        .flatten()
+-        .map(|need| {
++    // free it (`sweep_target`); the pass below checks each again. A copy let
++    // go waits for the submissions in flight (`host::retire`), so the card's
++    // figure lags: what a pressure pass freed in the last second counts as
++    // freed already (else the next passes would take the rest, oldest first).
++    static FREED_LATELY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++    let now = crate::host::now_ms();
++    let target = sweep_pressure_only().then(|| sweep_target(memory)).flatten().map(|need| {
++        let lately = if now.saturating_sub(FREED_LATELY[0].load(Relaxed)) < 1_000 { FREED_LATELY[1].load(Relaxed) } else { 0 };
++        need.saturating_sub(lately)
++    });
++    if target == Some(0) {
++        return;
++    }
++    let chosen: Option<std::collections::HashSet<usize>> = target.map(|need| {
+             let mut idle = Vec::new();
+             for &at in all.iter() {
+                 // SAFETY: as below.
+@@ -1962,6 +1971,23 @@ pub(crate) fn let_go_idle() {
+             crate::host::retire(host);
+         }
+     }
++    // One line per pressure pass that let something go (only with the
++    // switch): bursts or trickles. `used_after` is the card's figure less
++    // what went (the card itself frees it when the submissions in flight end).
++    if let (Some(need), Some([budget, used, ..]), true) = (target, memory, went > 0) {
++        let lately = if now.saturating_sub(FREED_LATELY[0].load(Relaxed)) < 1_000 { FREED_LATELY[1].load(Relaxed) } else { 0 };
++        FREED_LATELY[1].store(lately + bytes, Relaxed);
++        FREED_LATELY[0].store(now, Relaxed);
++        let pct = |b: u64| (u128::from(b) * 1000 / u128::from(budget.max(1))) as f64 / 10.0;
++        tracing::info!(
++            copies = went,
++            freed_mb = bytes >> 20,
++            needed_mb = need >> 20,
++            used_before = pct(used),
++            used_after = pct(used.saturating_sub(bytes)),
++            "texture sweep under pressure: oldest idle copies let go (VICTORY_TEXTURE_SWEEP_PRESSURE)"
++        );
++    }
+     if went > 0 {
+         crate::host::trail(|| {
+             format!(
+-- 
+2.56.0.windows.3
+

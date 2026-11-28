@@ -60,6 +60,10 @@ Added 2026-11-27. Each folder below applies on top of `b44/` (plus `b44a/` where
 | `patches/b72-guard/` | b72 | victory-shader build.rs reads its folder at run time and stops the build when it finds no source file (after a folder move it had hashed nothing: empty translator hash, stale shader cache key) | built (b72); no game run yet |
 | `patches/b74/` | b72-guard | idle texture copies stay while the card has room (`VICTORY_TEXTURE_SWEEP_PRESSURE=1`, off) + the "could not be tiled" warning names and counts each kind | built; no game run yet |
 | `patches/b75/` | b74 | buffer views off 16 bytes / structured views of stride != 4 made as structured views of 4-byte elements (`VICTORY_DWORD_VIEWS=1`, off; card probe on an RTX 3060 passed) | built; no game run yet |
+| `patches/b76/` | b75 | under `VICTORY_TEXTURE_SWEEP_PRESSURE=1`: past 75% of the card budget the oldest idle copies go first, only until use is back under 70% (all idle ones if that is not enough), with one log line per pass | built; not in a game run yet |
+| `patches/b77/` | b76 | a split submission's lists give their descriptor-table slots back (fork #1320, via VIctory-NVIDIA 1d3b4143), with a guard for lists also held in the rest (always on) | in game runs b78run1, b79run1 |
+| `patches/b78/` | b77 | diagnostics only: where the relay's landings go per frame (card-memory copies, PC-memory copies, read-backs) and the fills that settle for title memory read; relay-path pieces counted in the frame account | game run b78run1: card-memory copies 147 ms/frame, fill settles touch a 174 MiB written range |
+| `patches/b79/` | b78 | pages a landing wrote are compared before they are sent up again (`VICTORY_LAND_ECHO=1`, off; hand port of VIctory-NVIDIA e162982e/9c414454) | built; switch not in a game run yet (b79run1 ran with `VICTORY_CARD_FETCH_INFLIGHT=1`: card-memory copies 147 -> 52 ms, fps unchanged) |
 
 Notes: these are patches only, made from public sources (the fork, upstream PRs) and our own changes. No game data, captures, shader containers or binaries.
 

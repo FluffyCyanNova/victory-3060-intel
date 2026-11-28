@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VIctory contributor <contributor@users.noreply.invalid>
+Date: Sat, 28 Nov 2026 19:19:24 +0800
+Subject: [PATCH] GPU: a split submission's lists give their descriptor tables'
+ slots back (#1320)
+
+As submit_cut does after the same execute: the lists run at once are not
+detached, so nothing gave their dynamic slots back before the title reset
+them. Lists also held for later keep them: their state goes with the held
+part. After VIctory-NVIDIA 1d3b4143 (fxceless/victory-fork af23c65, #1320),
+plus the guard for a list named in both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/queue.rs | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 8fb8ef83c..e786e95e3 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -203,6 +203,26 @@ fn submit_cut(this: This, lists: &[This]) {
+     release_held(false);
+ }
+ 
++/// Of the first `cut` of `lists` (run at once), those not named again
++/// among the rest (held for later).
++fn ran_alone<T: Copy + PartialEq>(lists: &[T], cut: usize) -> Vec<T> {
++    let (now, rest) = lists.split_at(cut.min(lists.len()));
++    now.iter().copied().filter(|l| !rest.contains(l)).collect()
++}
++
++#[cfg(test)]
++mod ran_alone_tests {
++    /// A split submission gives back the slots of the lists it ran at
++    /// once, except a list it also holds for later.
++    #[test]
++    fn lists_run_at_once_give_their_slots_back_unless_also_held() {
++        assert_eq!(super::ran_alone(&[1, 2, 3, 4], 2), vec![1, 2]);
++        assert_eq!(super::ran_alone(&[1, 2, 1, 4], 2), vec![2]);
++        assert_eq!(super::ran_alone(&[1, 2], 2), vec![1, 2]);
++        assert_eq!(super::ran_alone(&[1, 2], 0), Vec::<i32>::new());
++    }
++}
++
+ /// A submission to a queue that honours waits, list by list ([`split`]).
+ /// shortcut: a wait still holds its whole list, not only the commands
+ /// after it; and lists named twice among those held stay in one piece.
+@@ -241,6 +261,12 @@ fn submit_split(this: This, lists: &[This]) {
+             .filter_map(|&l| crate::list::host_list(l))
+             .collect();
+         host.execute(&now);
++        // They have run: their descriptor tables' slots are free again, as
++        // in `submit_cut` after the same call (fork #1320, VIctory-NVIDIA
++        // 1d3b4143). Not those also named among the lists held: their
++        // state, slots included, goes with the held part (`list::detach`).
++        let done: Vec<This> = ran_alone(lists, cut);
++        crate::list::tables_done(&done);
+     }
+     if cut < lists.len() {
+         static SEEN: AtomicU64 = AtomicU64::new(0);
+-- 
+2.56.0.windows.3
+

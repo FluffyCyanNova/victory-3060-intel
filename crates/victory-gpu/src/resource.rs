@@ -1756,7 +1756,8 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// stood in it): textures that go black for a frame or a few when they
 /// come back into view. With the switch a copy stays while there is room
 /// for more ([`sweeps_under_pressure`]), and the sweep works as before once
-/// there is not.
+/// there is not: from three quarters of the budget the oldest idle copies
+/// go first, only as many as bring the card under 70% ([`sweep_target`]).
 #[cfg(windows)]
 fn sweep_pressure_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1775,6 +1776,61 @@ fn sweeps_under_pressure(room: bool, memory: Option<[u64; 4]>) -> bool {
         return true;
     };
     budget == 0 || !room || u128::from(used) * 100 >= u128::from(budget) * 75
+}
+
+/// With [`sweep_pressure_only`]: the bytes the sweep should free, oldest
+/// first, to bring the card from three quarters of its budget or more back
+/// under 70% ([`oldest_covering`]). `None`: no byte target (the queue has no
+/// room while the card is under 75%, or no budget is known), so every idle
+/// copy goes, as before.
+#[cfg(windows)]
+fn sweep_target(memory: Option<[u64; 4]>) -> Option<u64> {
+    let [budget, used, ..] = memory?;
+    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * 75 {
+        return None;
+    }
+    Some(used - budget / 100 * 70)
+}
+
+/// How many of `idle` (last use, bytes), sorted here oldest first, the
+/// sweep lets go to free `need` bytes: the fewest oldest ones whose bytes
+/// reach it, or all of them when they do not.
+#[cfg(windows)]
+fn oldest_covering<T>(idle: &mut [(u64, u64, T)], need: u64) -> usize {
+    idle.sort_unstable_by_key(|&(used, ..)| used);
+    let mut freed = 0u64;
+    for (i, &(_, bytes, _)) in idle.iter().enumerate() {
+        if freed >= need {
+            return i;
+        }
+        freed = freed.saturating_add(bytes);
+    }
+    idle.len()
+}
+
+#[cfg(all(test, windows))]
+mod sweep_oldest_tests {
+    use super::{oldest_covering, sweep_target};
+
+    const MB: u64 = 1 << 20;
+
+    /// Under pressure the oldest idle copies go first, only as many as
+    /// bring the card back under 70% of its budget.
+    #[test]
+    fn the_oldest_idle_copies_go_first_and_only_as_many_as_needed() {
+        assert_eq!(sweep_target(Some([11_345 * MB, 8_508 * MB, 0, 0])), None);
+        assert_eq!(sweep_target(None), None);
+        assert_eq!(sweep_target(Some([0, 0, 0, 0])), None);
+        assert_eq!(sweep_target(Some([1000, 800, 0, 0])), Some(100));
+        let mut idle = vec![(30u64, 60u64, 'c'), (10, 50, 'a'), (20, 40, 'b'), (40, 10, 'd')];
+        assert_eq!(oldest_covering(&mut idle, 100), 3);
+        assert_eq!(idle.iter().map(|e| e.2).collect::<String>(), "abcd");
+        assert_eq!(oldest_covering(&mut idle, 90), 2);
+        assert_eq!(oldest_covering(&mut idle, 1), 1);
+        assert_eq!(oldest_covering(&mut idle, 0), 0);
+        // not enough idle bytes: all of them go, as before
+        assert_eq!(oldest_covering(&mut idle, 1000), 4);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1842,7 +1898,45 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // With the switch and a byte target: only the oldest idle copies that
+    // free it (`sweep_target`); the pass below checks each again. A copy let
+    // go waits for the submissions in flight (`host::retire`), so the card's
+    // figure lags: what a pressure pass freed in the last second counts as
+    // freed already (else the next passes would take the rest, oldest first).
+    static FREED_LATELY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let target = sweep_pressure_only().then(|| sweep_target(memory)).flatten().map(|need| {
+        let lately = if now.saturating_sub(FREED_LATELY[0].load(Relaxed)) < 1_000 { FREED_LATELY[1].load(Relaxed) } else { 0 };
+        need.saturating_sub(lately)
+    });
+    if target == Some(0) {
+        return;
+    }
+    let chosen: Option<std::collections::HashSet<usize>> = target.map(|need| {
+            let mut idle = Vec::new();
+            for &at in all.iter() {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                    continue;
+                }
+                let used = r.host.used.load(Relaxed);
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((host, _)) = made.as_ref()
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+                {
+                    idle.push((used, host.bytes, at));
+                }
+            }
+            let n = oldest_covering(&mut idle, need);
+            idle[..n].iter().map(|&(.., at)| at).collect()
+        });
     for &at in all.iter() {
+        if chosen.as_ref().is_some_and(|c| !c.contains(&at)) {
+            continue;
+        }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -1876,6 +1970,23 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    // One line per pressure pass that let something go (only with the
+    // switch): bursts or trickles. `used_after` is the card's figure less
+    // what went (the card itself frees it when the submissions in flight end).
+    if let (Some(need), Some([budget, used, ..]), true) = (target, memory, went > 0) {
+        let lately = if now.saturating_sub(FREED_LATELY[0].load(Relaxed)) < 1_000 { FREED_LATELY[1].load(Relaxed) } else { 0 };
+        FREED_LATELY[1].store(lately + bytes, Relaxed);
+        FREED_LATELY[0].store(now, Relaxed);
+        let pct = |b: u64| (u128::from(b) * 1000 / u128::from(budget.max(1))) as f64 / 10.0;
+        tracing::info!(
+            copies = went,
+            freed_mb = bytes >> 20,
+            needed_mb = need >> 20,
+            used_before = pct(used),
+            used_after = pct(used.saturating_sub(bytes)),
+            "texture sweep under pressure: oldest idle copies let go (VICTORY_TEXTURE_SWEEP_PRESSURE)"
+        );
     }
     if went > 0 {
         crate::host::trail(|| {
