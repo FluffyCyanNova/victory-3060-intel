@@ -21,7 +21,7 @@ to title memory on a separate thread.
 
 | Problem | What we found | State |
 |---|---|---|
-| Frame rate (~3-5 fps) | Bound by preparing (uploads of ~100-120 MB per frame) plus GPU. Removing barrier waits gave nothing on either PC. Faster copy-back did not raise fps. | Open. Next lever: card-side copy steps (port from VIctory-NVIDIA). |
+| Frame rate (~3-5 fps; 12.6 fps on the VIctory-NVIDIA base, same PC) | Bound by preparing (uploads of ~100-120 MB per frame) plus GPU. Removing barrier waits gave nothing on either PC. Faster copy-back did not raise fps. | Open. Next lever: card-side copy steps (port from VIctory-NVIDIA). |
 | Confetti faces / skin noise | Small packed texture levels read past their end into a neighbour (fork #1401). Level-by-level residency removed it but broke other textures and cost speed. A narrow port (b81) removed the garbage tiles; some skin noise still appears while a new copy waits for its upload. | Partly fixed. |
 | One-frame black textures | Idle texture copies were let go while the card had room and made again black. The pressure sweep (b74/b76) keeps them. | Better with `VICTORY_TEXTURE_SWEEP_PRESSURE=1`. |
 | No mouth / lip animation | Same on other 32-lane NVIDIA cards; 64-lane cards work. Leads: 16-bit face data read as floats (fork #927), or a refused 64-lane program. | Open. |
@@ -74,6 +74,11 @@ to title memory on a separate thread.
 - Problem: six 64-lane compute programs refused by the card on a 32-lane host.
 - Tried: fork PR #1141, the wave-wide form as a last resort (security-reviewed before use).
 - Result: refused 6 -> 3 (a10179ab water, 2cc4c197 tracing tiles, 369cbe90 particle visibility now made); no device loss. New translator hash, so a cold shader cache this run (frame numbers not comparable). Lip sync still missing; skin-noise bands still seen early. Kept.
+
+### nvrun1 (comparison: VIctory-NVIDIA main e1f2eb604, unchanged, diagnostics build, its own launcher defaults)
+- Problem: is our base the reason for the low frame rate?
+- Tried: the VIctory-NVIDIA tree as its users run it (card-side copy steps, upload ahead, texture pool and ~45 other launcher settings), same PC, same profile, same scene; reviewed for security before it was built.
+- Result: 12.6 fps (80 ms per frame, preparing 54 ms, copies 27 ms / 49 MB) against 3.4 fps (305 ms, preparing 132 ms) for our b81; no refused programs; lip sync works. Next: move this fork onto that base and keep only our fixes it lacks.
 
 ## Next- A same-scene comparison with the VIctory-NVIDIA tree, then possibly moving this fork onto that base.
 - A build without diagnostics, to measure the true frame rate.
