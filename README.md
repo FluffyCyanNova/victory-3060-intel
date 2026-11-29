@@ -17,7 +17,7 @@ developer or publisher.
 | GPU | RTX 3060 12 GB |
 | CPU | Intel Core i3 (4 cores / 8 threads) |
 | RAM | 32 GB DDR4-3000 |
-| Storage | one HDD |
+| Storage | two HDDs (game files on one, VIctory on the other); Windows on a 256 GB SSD (too small for either), shader cache on it |
 | OS | Windows 11 |
 | Console profile | Series S |
 
@@ -39,6 +39,30 @@ developer or publisher.
   are carried here unchanged apart from one merge conflict.
 - This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
 
+## Status of this fork (2026-11-29, build b81)
+
+**Runs the opening, the prison section and the boat mission on the test PC at about 3-4.5 frames per second.**
+A second, faster NVIDIA card runs the same builds at about 5.5 fps. Every run, what was tried and what came of it: [docs/test-runs.md](docs/test-runs.md).
+
+| Area | State |
+|---|---|
+| Opening, prison, robbery, boat mission | play through; water is lit |
+| Frame rate | ~3-4.5 fps; bound by CPU-side preparing (uploads of ~100-120 MB of title memory per frame) plus GPU time, not by barriers or copy-back |
+| Faces | the confetti on faces is fixed by VICTORY_PACKED_LEVELS=1 (b81); skin noise still shows on some characters until a new texture copy's upload lands |
+| Texture pop-in | one-frame black textures much rarer with VICTORY_TEXTURE_SWEEP_PRESSURE=1 |
+| Saves | do not load yet; each run starts a new game |
+| Input | pad, keyboard as a pad (I/J/K/L to look), mouse look with VICTORY_MOUSE_LOOK=1 (b80) |
+
+### Known problems (2026-11-29)
+
+- No mouth or lip animation (also on other 32-lane NVIDIA cards).
+- Vertex spikes: stretched triangles from characters.
+- Water holes: dark, grid-snapped tiles on the water surface.
+- Skin noise on some characters while their textures load.
+- Six 64-lane compute programs are refused by the card on 32-lane hosts; four programs are skipped on purpose (see docs/test-runs.md).
+- Saves do not load.
+
+The section below is the status from 2026-11-25, kept for history.
 ## Status of this fork (2026-11-25)
 
 **Not playable yet: 2.5 to 4 frames per second, and shadowed areas are black.**

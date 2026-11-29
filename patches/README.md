@@ -110,6 +110,24 @@ All are environment variables. "off" means nothing changes unless set.
 | `VICTORY_CENSUS=1`, `VICTORY_CENSUS_SECONDS=<s>` | off | census of card copies in the log |
 | `VICTORY_KEEP_GONE=1` or `<frames>` | off | a streamed-out texture keeps its last view |
 | `VICTORY_HEAP_WORKER=1` | off | (b45-prep) textures picked by index uploaded on their own thread; needs `VICTORY_LATE_WAIT` |
+| `VICTORY_SECTION_MB=<n>` | 2 | (b47) physical pages come from sections of up to n MiB |
+| `VICTORY_DSTORAGE_HANDLES=0` | on | (b48) DirectStorage workers share handles as before |
+| `VICTORY_TEXTURE_BACK=1` | off | (b51) copy-back of textures the title reads on the CPU (fork #999) |
+| `VICTORY_HEAP_LOCKS=1`, `VICTORY_CARD_SYNC_BATCH=1` | off | (b53) hand ports of fork switches |
+| `VICTORY_NAN_SCRUB=1` | off | (b55) infinities and NaNs a shader hands on are scrubbed |
+| `VICTORY_THREAD_TICKET=1` | off | (b56) relabelled compute threads take their ids from a counter |
+| `VICTORY_SETTLE_ROOM=1` | off | (b57) flights get more room before they are settled |
+| `VICTORY_HEAD_CAP=1` | off | (b58) head-block cap of fork #1391 |
+| `VICTORY_PIPELINE_X_DUMP=<folder>`, `VICTORY_SHADER_HASHES=<file>` | off | (b59) diagnostics: unimplemented pipeline methods, which shaders reach us |
+| `VICTORY_CAPTURE_TRIGGER=<file>`, `VICTORY_CAPTURE_LATE=1` | off | (b67) capture the next frames when the file appears; saved frames keep the free present |
+| `VICTORY_RAW_OWN_COPY=1` | off | (b69) raw buffer views off 16 bytes get their own copy |
+| `VICTORY_TEXTURE_BACK_PROGRAMS` | off | (b70) textures copied back by the program that writes them |
+| `VICTORY_OWNERLESS_VIEWS=<n>` | 1,048,576 | (b72) how many entries of views no resource releases are kept (0 = all) |
+| `VICTORY_TEXTURE_SWEEP_PRESSURE=1` | off | (b74, b76) idle texture copies stay while the card has room; past 75% the oldest go first |
+| `VICTORY_DWORD_VIEWS=1` | off | (b75) buffer views off 16 bytes made as structured views of 4-byte elements |
+| `VICTORY_LAND_ECHO=1` | off | (b79) pages a landing wrote are not sent up again |
+| `VICTORY_MOUSE_LOOK=1`, `VICTORY_MOUSE_SENS=<f>` | off, 0.05 | (b80) mouse drives the keyboard pad's right stick when no pad is connected |
+| `VICTORY_PACKED_LEVELS=1` | off | (b81) textures another texture starts inside are read only up to it (fork #1401) |
 
 ## Credit
 
