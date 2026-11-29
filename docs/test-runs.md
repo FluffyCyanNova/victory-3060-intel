@@ -27,7 +27,7 @@ to title memory on a separate thread.
 | No mouth / lip animation | Same on other 32-lane NVIDIA cards; 64-lane cards work. Leads: 16-bit face data read as floats (fork #927), or a refused 64-lane program. | Open. |
 | Water holes (dark grid-snapped tiles) | Seen on both PCs, with and without the tests. | Open. |
 | Vertex spikes (stretched triangles from characters) | Not touched by any change so far. | Open. |
-| Six compute programs refused on 32-lane hosts | All 64-lane programs. Fork #1141 / #1248 make three of them on another card. | Open. |
+| Six compute programs refused on 32-lane hosts | All 64-lane programs. Fork #1141 (b82, `VICTORY_WAVE_WIDE=last`) makes three of them here (water, tracing tiles, particle visibility) with no device loss. | 3 left (02384a60, 2da4beb3, 6b82bc7d). |
 
 ## Runs
 
@@ -70,8 +70,12 @@ to title memory on a separate thread.
 - Tried: the pressure sweep (oldest idle copies go first, only past 75% of the card budget).
 - Result: 3.4 fps; fewer one-frame black pops, textures stay; skin noise still appears until a new copy's upload lands; vertex spikes unchanged. Kept.
 
-## Next
-- Fork #1141 (`VICTORY_WAVE_WIDE=last`) for three refused 64-lane programs, after a security review.
+### b82run1 (b82 + `VICTORY_PACKED_LEVELS=1` + `VICTORY_TEXTURE_SWEEP_PRESSURE=1` + `VICTORY_WAVE_WIDE=last`)
+- Problem: six 64-lane compute programs refused by the card on a 32-lane host.
+- Tried: fork PR #1141, the wave-wide form as a last resort (security-reviewed before use).
+- Result: refused 6 -> 3 (a10179ab water, 2cc4c197 tracing tiles, 369cbe90 particle visibility now made); no device loss. New translator hash, so a cold shader cache this run (frame numbers not comparable). Lip sync still missing; skin-noise bands still seen early. Kept.
+
+## Next- A same-scene comparison with the VIctory-NVIDIA tree, then possibly moving this fork onto that base.
 - A build without diagnostics, to measure the true frame rate.
 - A test for the water holes (every submission settled before the next).
 - Card-side copy steps (VIctory-NVIDIA) for the upload cost; the face-data fix (fork #927) for lip sync.

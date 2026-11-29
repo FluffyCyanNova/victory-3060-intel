@@ -66,6 +66,7 @@ Added 2026-11-27. Each folder below applies on top of `b44/` (plus `b44a/` where
 | `patches/b79/` | b78 | pages a landing wrote are compared before they are sent up again (`VICTORY_LAND_ECHO=1`, off; hand port of VIctory-NVIDIA e162982e/9c414454) | second test PC: skips ~33 MB/frame, no fps gain; b79run1 ran with `VICTORY_CARD_FETCH_INFLIGHT=1`: card-memory copies 147 -> 52 ms, fps unchanged |
 | `patches/b80/` | b79 | mouse look for the keyboard's stand-in pad (`VICTORY_MOUSE_LOOK=1`, off; `VICTORY_MOUSE_SENS`), only with no pad connected and the window focused; README controls note | built; unit tests; not tried in game yet |
 | `patches/b81/` | b80 | textures another placed texture starts inside are read only up to it and shown from their first own level (`VICTORY_PACKED_LEVELS=1`, off; hand port of fork #1401), plus the small-texture guard of fork 32a8c87d (always on) | game run b81run1: no garbage tiles, faces mostly clean; skin noise on some characters still comes and goes |
+| `patches/b82/` | b81 | fork PR #1141 by grindersky, unchanged: a 64-lane program no other form lowers on a 32-lane host takes the wave-wide branches form as a last resort (`VICTORY_WAVE_WIDE=last`; `=1` and unset unchanged) | game run b82run1: refused programs 6 -> 3 (a10179ab, 2cc4c197, 369cbe90 made), no device loss; lip sync still missing |
 
 Notes: these are patches only, made from public sources (the fork, upstream PRs) and our own changes. No game data, captures, shader containers or binaries.
 
@@ -128,6 +129,7 @@ All are environment variables. "off" means nothing changes unless set.
 | `VICTORY_LAND_ECHO=1` | off | (b79) pages a landing wrote are not sent up again |
 | `VICTORY_MOUSE_LOOK=1`, `VICTORY_MOUSE_SENS=<f>` | off, 0.05 | (b80) mouse drives the keyboard pad's right stick when no pad is connected |
 | `VICTORY_PACKED_LEVELS=1` | off | (b81) textures another texture starts inside are read only up to it (fork #1401) |
+| `VICTORY_WAVE_WIDE=last` | off | (b82, fork #1141) wave-wide form only after every other form fails; not the same as `=1` |
 
 ## Credit
 

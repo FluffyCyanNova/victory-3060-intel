@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VIctory contributor <contributor@users.noreply.invalid>
+Date: Sun, 29 Nov 2026 12:17:31 +0800
+Subject: [PATCH] shader: VICTORY_WAVE_WIDE=last, wave-wide branches only where
+ nothing else takes a wave64 program
+
+Port of fork PR #1141 (f59dbdcfd by grindersky), unchanged: on a 32-lane
+host the wave-wide branches form is tried after every other form, so it
+only touches console wave64 compute programs that would otherwise be
+refused (WaveSize 64, E_INVALIDARG). Unset and VICTORY_WAVE_WIDE=1 behave
+as before. Security scan of the PR by the Watchdog: clean.
+
+Offline on an RTX 3060 (translate --validate --pipelines,
+VICTORY_HOST_WAVE=32): with =last a10179ab7eda0dc3, 2cc4c197ee29e291 and
+369cbe906ea72764 now make pipelines; 02384a60fda6f2d0, 2da4beb386509b77
+and 6b82bc7d22016cb5 stay refused; 5dc3b25986622949 and 6f225b641c5b0708
+are made by an earlier form either way and are not touched.
+
+(cherry picked from commit f59dbdcfdc24510c1d02d08eefd5c1529b0f11ad)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/mod.rs | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 7b6ff125b..711ccfd4e 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -456,6 +456,10 @@ pub fn emit(
+         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+         // has no barrier, stays on.
+         let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
++        // `VICTORY_WAVE_WIDE=last`: the same form, but only for programs that every other
++        // form below leaves at 64 lanes (on a 32-lane host those are refused outright), so
++        // the programs the approximate forms already take keep their barrier-free form.
++        let wide_last = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "last");
+         // exact first: each host wave on its own where that is exact (the idiom, every
+         // form; no barriers), then the other exact forms; then approximate
+         for exact in [true, false] {
+@@ -537,6 +541,23 @@ pub fn emit(
+                 }
+             }
+         }
++        if wide_last {
++            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
++            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
++            let bases = [
++                deep.as_ref().map(|f| &f.0),
++                forms[1].1.as_ref().map(|f| &f.0),
++                forms[0].1.as_ref().map(|f| &f.0),
++                Some(p),
++            ];
++            if let Some(base) = bases.into_iter().flatten().next() {
++                let again = widen(c, native, base, why);
++                report("wave-wide branches (last)", &again);
++                if done(&again) {
++                    return again.map(|(shader, _)| shader);
++                }
++            }
++        }
+     }
+     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
+     // trace programs), or a mask holding lanes outside EXEC written behind a per-lane skip:

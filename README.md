@@ -59,7 +59,7 @@ A second, faster NVIDIA card runs the same builds at about 5.5 fps. Every run, w
 - Vertex spikes: stretched triangles from characters.
 - Water holes: dark, grid-snapped tiles on the water surface.
 - Skin noise on some characters while their textures load.
-- Six 64-lane compute programs are refused by the card on 32-lane hosts; four programs are skipped on purpose (see docs/test-runs.md).
+- Three 64-lane compute programs are still refused by the card on 32-lane hosts (six before b82); four programs are skipped on purpose (see docs/test-runs.md).
 - Saves do not load.
 
 The section below is the status from 2026-11-25, kept for history.
