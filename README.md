@@ -1,5 +1,9 @@
 # VIctory fork (work in progress)
 
+> **ARCHIVED (2026-11-29). Use [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) instead.**
+> On the same test PC (RTX 3060, 4-core i3, Series S profile, same scene) its unchanged main build ran at 12.6 fps against 3.4 fps for this fork's builds (b81/b82), with no refused shader programs and with working lip sync. This repository stays as a read-only record of the patches and test runs ([docs/test-runs.md](docs/test-runs.md)); it gets no more updates.
+
+
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. This fork follows upstream
