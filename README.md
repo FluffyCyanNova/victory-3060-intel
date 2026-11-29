@@ -265,6 +265,12 @@ title's window has focus:
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
+`VICTORY_MOUSE_LOOK=1` (off by default) adds the mouse to that pad: movement
+turns the right stick (`VICTORY_MOUSE_SENS`, default 0.05 of the stick per
+pixel per 8 ms poll), the left button is the right trigger, the right button
+the left one. While it is on and the window has focus the cursor is kept in
+the window; it is let go when focus leaves or a pad is connected.
+
 ## Commands
 
 ```

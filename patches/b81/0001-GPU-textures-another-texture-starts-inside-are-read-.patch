@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VIctory contributor <contributor@users.noreply.invalid>
+Date: Sun, 29 Nov 2026 11:09:20 +0800
+Subject: [PATCH] GPU: textures another texture starts inside are read only up
+ to it (VICTORY_PACKED_LEVELS=1)
+
+Hand port of fork #1401 (b2230981c + 32a8c87d), the packed-levels half only.
+A placed texture, not made with levels on demand, inside whose span at full
+size another placed texture starts is detiled only up to that start: the
+levels past it are zeros in its staging buffer, and its views start at the
+first level from which every smaller one is its own (the slots are made
+again through descriptor::host::levels_changed, clamped by tiles::show_from,
+as for levels on demand). It is detiled anew when a neighbour comes or goes,
+and its look after an upload fingerprints its own bytes alone. Without it
+such a texture showed the neighbour's bytes as its large levels (green and
+magenta speckles, a lattice on faces). VICTORY_LEVELS_ON_DEMAND=1 removed
+them, at the cost of level-by-level residency; this keeps every other
+texture path as it was.
+
+Spans::next_start no longer builds a range past the end for a texture no
+longer than its first block (32a8c87d; it panicked once any small texture
+was asked about).
+
+Off by default. Left out: VICTORY_RECHECK_FRAMES / _EVERY / _A_PASS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/descriptor/host.rs |   8 +
+ crates/victory-gpu/src/resource.rs        |   9 +-
+ crates/victory-gpu/src/texture.rs         | 170 +++++++++++++++++++++-
+ 3 files changed, 180 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 6b4bf9ccf..208db4c79 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -310,6 +310,11 @@ impl Spans {
+     /// The first span that starts inside `[start, end)` past the first
+     /// [`HEAD`] bytes of it.
+     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
++        // (A texture no longer than its first block has no room for one;
++        // the range would start past its end. Fork #1401, 32a8c87d.)
++        if start.saturating_add(HEAD) >= end {
++            return None;
++        }
+         self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+     }
+ 
+@@ -3498,6 +3503,9 @@ mod tests {
+         spans.note(3, 0x1_6000, 0x1_6000 + 0x5_6000, true);
+         assert_eq!(spans.next_start(0x1_0000, 0x1_0000 + 0x5_6000), Some(0x1_6000));
+         assert_eq!(spans.next_start(0x1_6000, 0x1_6000 + 0x5_6000), None);
++        // A texture no longer than its first block: no room for one (the
++        // range would have started past its end).
++        assert_eq!(spans.next_start(0x1_0000, 0x1_0000 + HEAD / 2), None);
+         assert_eq!(spans.first_viewed(0x1_0000), Some(1));
+         assert_eq!(spans.first_viewed(0x1_6000), None);
+         assert_eq!(spans.slots_at(0x1_0000), vec![1, 2]);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 11241f841..74a334dff 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2355,10 +2355,15 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
+ 
+ /// The first level a view of title texture `this` may show, if its host
+ /// copy is made level by level and some level is held and has memory
+-/// (`crate::tiles::Tiled::first_shown`).
++/// (`crate::tiles::Tiled::first_shown`); else, with `VICTORY_PACKED_LEVELS=1`,
++/// the first level a texture holds whose span another texture starts in
++/// (`crate::texture::packed_first`).
+ #[cfg(windows)]
+ pub(crate) fn first_shown(this: This) -> Option<u32> {
+-    host_tiled(this)?.tiled()?.first_shown()
++    match host_tiled(this) {
++        Some(on_demand) => on_demand.tiled()?.first_shown(),
++        None => crate::texture::packed_first(this),
++    }
+ }
+ 
+ /// A host copy made without memory of its own (`crate::tiles`), as a
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index f3dd6f2ea..03f2cb2c2 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -605,6 +605,12 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource)
+         staging.forget();
+         staging.dirty.store(true, Relaxed);
+     }
++    // `VICTORY_PACKED_LEVELS=1`: the same for any other texture inside
++    // whose span another now starts, or no longer does.
++    if !staging.on_demand && packed_levels() && staging.packed_limit() != staging.judged()[1] {
++        staging.forget();
++        staging.dirty.store(true, Relaxed);
++    }
+     // Levels on demand: the last upload left a held level without tiles
+     // (the card had no room, or no heap could be had), and nothing else
+     // would record an upload again until the title writes the texture: the
+@@ -851,6 +857,19 @@ impl Staging {
+         [first, limit]
+     }
+ 
++    /// `VICTORY_PACKED_LEVELS=1`, for a texture not made with levels on
++    /// demand: where the next texture placed in this one's span starts, in
++    /// bytes from this one's start (`u64::MAX`: none does, or the switch is
++    /// off).
++    fn packed_limit(&self) -> u64 {
++        if self.on_demand || !packed_levels() {
++            return u64::MAX;
++        }
++        let start = self.memory as u64;
++        crate::descriptor::host::next_start(start, start.saturating_add(self.layout.size))
++            .map_or(u64::MAX, |at| at - start)
++    }
++
+     /// What [`Staging::judgement`] said at the last detiling.
+     fn judged(&self) -> [u64; 2] {
+         use std::sync::atomic::Ordering::Relaxed;
+@@ -1097,6 +1116,20 @@ impl Staging {
+             let held = self.held_levels(judged);
+             self.detiled.store(held, Relaxed);
+             held
++        } else if packed_levels() {
++            // The levels whose bytes lie where another texture starts are
++            // that texture's: zeros here, not its bytes read as this one's
++            // (colour noise, a lattice on a face), and the views start at
++            // the first level from which all are this one's.
++            use std::sync::atomic::Ordering::Relaxed;
++            let limit = self.packed_limit();
++            self.judged[1].store(limit, Relaxed);
++            let held = if limit == u64::MAX { u32::MAX } else { self.held_levels([0, limit]) };
++            let first = (held != u32::MAX)
++                .then(|| first_from(held, self.mips))
++                .flatten();
++            set_packed_first(self.memory as u64, first);
++            held
+         } else {
+             u32::MAX
+         };
+@@ -1138,22 +1171,118 @@ impl Staging {
+ /// anew.
+ pub(crate) fn unstage(resource: This) {
+     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(map) = map.as_mut() {
+-        map.remove(&(resource as usize));
++    let gone = map.as_mut().and_then(|map| map.remove(&(resource as usize)));
++    drop(map);
++    if let Some(gone) = gone
++        && packed_levels()
++    {
++        set_packed_first(gone.memory as u64, None);
++    }
++}
++
++/// `VICTORY_PACKED_LEVELS=1` (off by default; fork #1401, b2230981c): a
++/// placed texture inside whose memory at full size another placed texture
++/// starts (the title holds only its smallest levels and puts the next
++/// texture where the larger ones would be) is read only as far as that
++/// start: the levels past it are zeros in its host copy and its views start
++/// at the first level from which all are its own, as for a texture with
++/// levels on demand (`crate::tiles`). Without it such a texture showed its
++/// neighbour's bytes as its large levels (green and magenta speckles, a
++/// lattice on faces). Its look after an upload reads its own bytes alone.
++/// Textures with levels on demand are cut so already, and nothing else
++/// changes: no texture is made level by level.
++pub(crate) fn packed_levels() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_PACKED_LEVELS").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!(
++                "textures another texture starts inside are read only up to it, and shown from \
++                 the first level that is their own (VICTORY_PACKED_LEVELS=1)"
++            );
++        }
++        on
++    })
++}
++
++/// Per texture memory start: the first level its views show
++/// ([`packed_levels`]), for those cut short only. A table of its own, not
++/// the staging table: views are made with a texture's host side locked.
++static PACKED_FIRST: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
++
++/// Records the first level a view of the texture at `start` shows (`None`:
++/// all, as the title says); when it changed, its views are made again.
++fn set_packed_first(start: u64, first: Option<u32>) {
++    let was = {
++        let mut map = PACKED_FIRST.lock().unwrap_or_else(|e| e.into_inner());
++        let map = map.get_or_insert_with(HashMap::new);
++        match first {
++            Some(first) => map.insert(start, first),
++            None => map.remove(&start),
++        }
++    };
++    if was != first {
++        crate::descriptor::host::levels_changed(start);
+     }
+ }
+ 
++/// The first level a view of title texture `resource` shows, if it is cut
++/// short ([`packed_levels`]) and holds a level from which all are its own.
++pub(crate) fn packed_first(resource: This) -> Option<u32> {
++    if !packed_levels() {
++        return None;
++    }
++    let (memory, _) = crate::resource::texture_memory(resource)?;
++    let map = PACKED_FIRST.lock().unwrap_or_else(|e| e.into_inner());
++    map.as_ref()?.get(&(memory as u64)).copied()
++}
++
++/// The first of `levels` levels from which on every level is held (`held`:
++/// a bit a level, level 0 the largest), `None` if the smallest is not.
++fn first_from(held: u32, levels: u32) -> Option<u32> {
++    let levels = levels.min(32);
++    let mut first = None;
++    for level in (0..levels).rev() {
++        if held & (1 << level) == 0 {
++            break;
++        }
++        first = Some(level);
++    }
++    first
++}
++
++/// The part of `[0, len)` and of the ranges `mips` (offsets, bytes) before
++/// `limit`.
++fn cut_at(len: u64, mips: Option<Arc<[(u64, u64)]>>, limit: u64) -> (u64, Option<Arc<[(u64, u64)]>>) {
++    if limit >= len {
++        return (len, mips);
++    }
++    let mips = mips.map(|m| {
++        m.iter()
++            .filter(|&&(at, _)| at < limit)
++            .map(|&(at, n)| (at, n.min(limit - at)))
++            .collect::<Vec<_>>()
++            .into()
++    });
++    (limit, mips)
++}
++
+ /// Where a staged title texture's memory is: address and bytes, and the
+ /// ranges of it (offsets from the address, bytes) that [`fingerprint`]
+ /// reads besides its three windows: the start of every mip of every slice
+ /// ([`victory_formats::texture::Layout::sample_ranges`]). None with
+ /// `VICTORY_HEAP_RECHECK_MIPS=0`: the three windows alone, as before.
+ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64, Option<std::sync::Arc<[(u64, u64)]>>)> {
+-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+-    let staging = map.as_ref()?.get(&(resource as usize))?;
++    let staging = {
++        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
++        map.as_ref()?.get(&(resource as usize))?.clone()
++    };
+     let (at, len) = staging.memory();
+     let mips = recheck_mips().then(|| staging.layout.sample_ranges(MIP_WINDOW, MIP_RANGES).into());
+-    Some((at as u64, len as u64, mips))
++    // `VICTORY_PACKED_LEVELS=1`: of its own bytes only, up to where the
++    // next texture starts inside it (a change of that one is not this one's).
++    let (len, mips) = cut_at(len as u64, mips, staging.packed_limit());
++    Some((at as u64, len, mips))
+ }
+ 
+ /// Bytes [`fingerprint`] reads at the start of each mip, and the most mips
+@@ -1475,6 +1604,37 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
+     Some(s)
+ }
+ 
++#[cfg(test)]
++mod packed_tests {
++    use super::{cut_at, first_from};
++
++    /// Views start at the first level from which every smaller one is held.
++    #[test]
++    fn a_texture_cut_short_is_shown_from_its_own_levels() {
++        // Ten levels; the neighbour sits where levels 0 and 1 would be.
++        assert_eq!(first_from(0b11_1111_1100, 10), Some(2));
++        assert_eq!(first_from(0b11_1111_1111, 10), Some(0));
++        // A hole: only the levels below it count.
++        assert_eq!(first_from(0b11_1110_1100, 10), Some(5));
++        // The smallest is not held: as the title says.
++        assert_eq!(first_from(0b01_1111_1111, 10), None);
++        assert_eq!(first_from(0, 10), None);
++    }
++
++    /// A look after an upload reads the texture's own bytes alone.
++    #[test]
++    fn its_fingerprint_stops_where_the_next_texture_starts() {
++        let mips: std::sync::Arc<[(u64, u64)]> = vec![(0, 1024), (4096, 1024), (8000, 1024), (12288, 1024)].into();
++        let (len, cut) = cut_at(16384, Some(mips.clone()), 8192);
++        assert_eq!(len, 8192);
++        assert_eq!(&*cut.unwrap(), &[(0, 1024), (4096, 1024), (8000, 192)]);
++        // No neighbour: as it was.
++        let (len, same) = cut_at(16384, Some(mips.clone()), u64::MAX);
++        assert_eq!((len, same.as_deref()), (16384, Some(&*mips)));
++        assert_eq!(cut_at(16384, None, 4096), (4096, None));
++    }
++}
++
+ #[cfg(test)]
+ mod title_memory_tests {
+     use super::with_title;

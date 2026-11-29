@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VIctory contributor <contributor@users.noreply.invalid>
+Date: Sun, 29 Nov 2026 10:26:49 +0800
+Subject: [PATCH] Input: mouse look for the keyboard's stand-in pad
+ (VICTORY_MOUSE_LOOK=1)
+
+With no host pad connected and our window focused, mouse movement per
+8 ms poll turns the stand-in pad's right stick (VICTORY_MOUSE_SENS,
+default 0.05 of the stick per pixel; clamped; halves each still poll
+and rests below 0.02), added to I/J/K/L. The left button is the right
+trigger, the right button the left one. The cursor is clipped to the
+window and put back in its middle each poll; it is let go when focus
+leaves or a host pad connects. Off by default; the host pad path is
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ README.md                                   |   6 +
+ crates/victory-hle/src/modules/gameinput.rs | 226 +++++++++++++++++++-
+ 2 files changed, 222 insertions(+), 10 deletions(-)
+
+diff --git a/README.md b/README.md
+index 5290b2de0..c8ef26f85 100644
+--- a/README.md
++++ b/README.md
+@@ -254,6 +254,12 @@ title's window has focus:
+ | F / H | stick clicks |
+ | Esc, Tab | Menu, View |
+ 
++`VICTORY_MOUSE_LOOK=1` (off by default) adds the mouse to that pad: movement
++turns the right stick (`VICTORY_MOUSE_SENS`, default 0.05 of the stick per
++pixel per 8 ms poll), the left button is the right trigger, the right button
++the left one. While it is on and the window has focus the cursor is kept in
++the window; it is let go when focus leaves or a pad is connected.
++
+ ## Commands
+ 
+ ```
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 838826e11..938af4ab1 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -113,9 +113,82 @@ trait Source: Send {
+     fn keys(&mut self) -> Vec<KeyState>;
+     /// Motor speeds: low frequency (left), high frequency (right).
+     fn rumble(&mut self, slot: usize, low: u16, high: u16);
++    /// The mouse since the last call, when `look` (mouse look is on and no
++    /// host pad is connected) and the title's window has focus; the host
++    /// keeps the cursor in the window meanwhile and lets it go otherwise.
++    fn mouse(&mut self, look: bool) -> Mouse {
++        let _ = look;
++        Mouse::default()
++    }
+ }
+ 
+-fn fallback(keys: &[KeyState]) -> PadState {
++/// Mouse movement since the last poll in pixels (right and down positive),
++/// and the buttons held.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++struct Mouse {
++    dx: i32,
++    dy: i32,
++    left: bool,
++    right: bool,
++}
++
++/// Whether the mouse drives the stand-in pad while no host pad is connected
++/// (`VICTORY_MOUSE_LOOK=1`; off by default): movement turns its right stick,
++/// the left button pulls the right trigger, the right button the left one.
++fn mouse_look() -> bool {
++    static ON: LazyLock<bool> =
++        LazyLock::new(|| std::env::var("VICTORY_MOUSE_LOOK").is_ok_and(|v| v.trim() == "1"));
++    *ON
++}
++
++/// Stick deflection per pixel moved in one poll (`VICTORY_MOUSE_SENS`,
++/// default 0.05: 20 pixels in one poll of 8 ms is the stick held over).
++fn mouse_sens() -> f32 {
++    static SENS: LazyLock<f32> = LazyLock::new(|| {
++        std::env::var("VICTORY_MOUSE_SENS")
++            .ok()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .filter(|s| s.is_finite() && *s > 0.0)
++            .unwrap_or(DEFAULT_MOUSE_SENS)
++    });
++    *SENS
++}
++
++const DEFAULT_MOUSE_SENS: f32 = 0.05;
++/// What is left of the mouse's stick each poll the mouse does not move,
++/// and below which it is at rest.
++const MOUSE_DECAY: f32 = 0.5;
++const MOUSE_REST: f32 = 0.02;
++
++/// The mouse's part of the stand-in pad's right stick, kept between polls
++/// so that it comes to rest over a few polls when the mouse stops.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++struct Look {
++    x: f32,
++    y: f32,
++}
++
++impl Look {
++    fn step(&mut self, mouse: Mouse, sens: f32) -> Look {
++        fn axis(held: f32, moved: i32, sens: f32) -> f32 {
++            if moved != 0 {
++                (moved as f32 * sens).clamp(-1.0, 1.0)
++            } else if (held * MOUSE_DECAY).abs() < MOUSE_REST {
++                0.0
++            } else {
++                held * MOUSE_DECAY
++            }
++        }
++        // Screen y grows downwards, the stick's upwards.
++        *self = Look {
++            x: axis(self.x, mouse.dx, sens),
++            y: axis(self.y, -mouse.dy, sens),
++        };
++        *self
++    }
++}
++
++fn fallback(keys: &[KeyState], look: Look, mouse: Mouse) -> PadState {
+     let on = |vk: u8| {
+         if keys.iter().any(|k| k.virtual_key == vk) {
+             1.0
+@@ -123,17 +196,18 @@ fn fallback(keys: &[KeyState]) -> PadState {
+             0.0
+         }
+     };
++    let held = |b: bool| if b { 1.0 } else { 0.0 };
+     PadState {
+         buttons: FALLBACK_BUTTONS
+             .iter()
+             .filter(|(vk, _)| on(*vk) != 0.0)
+             .fold(0, |all, (_, bit)| all | bit),
+-        left_trigger: on(b'Z'),
+-        right_trigger: on(b'C'),
++        left_trigger: f32::max(on(b'Z'), held(mouse.right)),
++        right_trigger: f32::max(on(b'C'), held(mouse.left)),
+         left_x: on(b'D') - on(b'A'),
+         left_y: on(b'W') - on(b'S'),
+-        right_x: on(b'L') - on(b'J'),
+-        right_y: on(b'I') - on(b'K'),
++        right_x: (on(b'L') - on(b'J') + look.x).clamp(-1.0, 1.0),
++        right_y: (on(b'I') - on(b'K') + look.y).clamp(-1.0, 1.0),
+     }
+ }
+ 
+@@ -325,6 +399,8 @@ struct State {
+     pending: Vec<Event>,
+     /// Device callbacks running now: token and thread.
+     running: Vec<(u64, ThreadId)>,
++    /// The mouse's part of the stand-in pad's right stick.
++    look: Look,
+ }
+ 
+ pub struct Hub {
+@@ -369,6 +445,7 @@ impl Hub {
+                 callbacks: Vec::new(),
+                 pending: Vec::new(),
+                 running: Vec::new(),
++                look: Look::default(),
+             }),
+             returned: Condvar::new(),
+         }));
+@@ -401,12 +478,14 @@ impl Hub {
+ 
+     /// Reads the host once; device callbacks run on the calling thread.
+     fn poll(&self) {
+-        let (pads, keys) = {
++        let (pads, keys, mouse) = {
+             let mut source = lock(&self.source);
+             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+-            (pads, source.keys())
++            // Only for the stand-in pad: never while a host pad is there.
++            let look = mouse_look() && pads.iter().all(Option::is_none);
++            (pads, source.keys(), source.mouse(look))
+         };
+-        let events = self.state().poll(&self.devices, pads, keys);
++        let events = self.state().poll(&self.devices, pads, keys, mouse);
+         self.deliver(events);
+     }
+ 
+@@ -451,6 +530,7 @@ impl State {
+         devices: &[Device; DEVICES],
+         pads: [Option<PadState>; PADS],
+         keys: Vec<KeyState>,
++        mouse: Mouse,
+     ) -> Vec<Event> {
+         let now = now();
+         let mut events = std::mem::take(&mut self.pending);
+@@ -458,7 +538,13 @@ impl State {
+         for (slot, pad) in pads.into_iter().enumerate() {
+             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+         }
+-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
++        let look = if any_pad {
++            self.look = Look::default();
++            self.look
++        } else {
++            self.look.step(mouse, mouse_sens())
++        };
++        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, look, mouse)));
+         self.update(devices, FALLBACK, fallback, now, &mut events);
+         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+         events
+@@ -1084,8 +1170,10 @@ mod host {
+         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
+         XInputSetState,
+     };
++    use windows_sys::Win32::Foundation::{POINT, RECT};
+     use windows_sys::Win32::UI::WindowsAndMessaging::{
+-        GetForegroundWindow, GetWindowThreadProcessId,
++        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
++        SetCursorPos,
+     };
+ 
+     use super::*;
+@@ -1130,6 +1218,19 @@ mod host {
+     #[derive(Default)]
+     pub(super) struct Host {
+         empty_until: [Option<Instant>; PADS],
++        /// Mouse look holds the cursor (clipped to the window, put back in
++        /// its middle each poll).
++        holding: bool,
++    }
++
++    impl Host {
++        /// Gives the cursor back.
++        fn let_go(&mut self) {
++            if std::mem::take(&mut self.holding) {
++                // SAFETY: a null rectangle frees the cursor.
++                unsafe { ClipCursor(std::ptr::null()) };
++            }
++        }
+     }
+ 
+     impl Source for Host {
+@@ -1196,6 +1297,40 @@ mod host {
+             // SAFETY: a valid vibration; an empty slot just fails.
+             unsafe { XInputSetState(slot as u32, &speeds) };
+         }
++
++        fn mouse(&mut self, look: bool) -> Mouse {
++            if !look || !focused() {
++                self.let_go();
++                return Mouse::default();
++            }
++            let mut window = RECT::default();
++            let mut at = POINT::default();
++            // SAFETY: plain queries into locals; the window is ours (focused).
++            let known = unsafe {
++                GetWindowRect(GetForegroundWindow(), &mut window) != 0 && GetCursorPos(&mut at) != 0
++            };
++            if !known || window.right <= window.left || window.bottom <= window.top {
++                self.let_go();
++                return Mouse::default();
++            }
++            let (x, y) = ((window.left + window.right) / 2, (window.top + window.bottom) / 2);
++            // The first poll that holds it only puts it in the middle.
++            let moved = std::mem::replace(&mut self.holding, true);
++            // SAFETY: a rectangle of ours, a point inside it. Clipped again
++            // each poll: the window may have moved.
++            unsafe {
++                ClipCursor(&window);
++                SetCursorPos(x, y);
++            }
++            // SAFETY: plain queries (VK_LBUTTON, VK_RBUTTON).
++            let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
++            Mouse {
++                dx: if moved { at.x - x } else { 0 },
++                dy: if moved { at.y - y } else { 0 },
++                left: held(0x01),
++                right: held(0x02),
++            }
++        }
+     }
+ 
+     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+@@ -1285,6 +1420,9 @@ mod tests {
+         pads: [Option<PadState>; PADS],
+         keys: Vec<KeyState>,
+         rumble: Vec<(usize, u16, u16)>,
++        /// Handed out (once) when asked with `look`; every ask's `look`.
++        mouse: Mouse,
++        looks: Vec<bool>,
+     }
+ 
+     struct Fake(Arc<Mutex<FakeHost>>);
+@@ -1299,6 +1437,15 @@ mod tests {
+         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+             self.0.lock().unwrap().rumble.push((slot, low, high));
+         }
++        fn mouse(&mut self, look: bool) -> Mouse {
++            let mut host = self.0.lock().unwrap();
++            host.looks.push(look);
++            if look {
++                std::mem::take(&mut host.mouse)
++            } else {
++                Mouse::default()
++            }
++        }
+     }
+ 
+     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+@@ -1523,6 +1670,65 @@ mod tests {
+         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+     }
+ 
++    #[test]
++    fn the_mouse_turns_the_stand_in_pads_right_stick_and_comes_to_rest() {
++        let sens = DEFAULT_MOUSE_SENS;
++        let mut look = Look::default();
++        // Right 10, up 4: half the stick right, a fifth up.
++        let moved = Mouse { dx: 10, dy: -4, ..Default::default() };
++        assert_eq!(look.step(moved, sens), Look { x: 10.0 * sens, y: 4.0 * sens });
++        // Far beyond the stick: held over, no further.
++        let far = Mouse { dx: -500, dy: 500, ..Default::default() };
++        assert_eq!(look.step(far, sens), Look { x: -1.0, y: -1.0 });
++        // Stopped: halves each poll, then at rest.
++        let still = Mouse::default();
++        assert_eq!(look.step(still, sens), Look { x: -0.5, y: -0.5 });
++        let rest = (0..8).map(|_| look.step(still, sens)).last().unwrap();
++        assert_eq!(rest, Look::default());
++
++        // Keys and mouse add up and stay in range; buttons pull the triggers.
++        let pad = fallback(
++            &[key(b'L'), key(b'K')],
++            Look { x: 0.5, y: 0.25 },
++            Mouse { left: true, ..Default::default() },
++        );
++        assert_eq!(
++            (pad.right_x, pad.right_y, pad.right_trigger, pad.left_trigger),
++            (1.0, -0.75, 1.0, 0.0)
++        );
++        let pad = fallback(&[], Look::default(), Mouse { right: true, ..Default::default() });
++        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
++    }
++
++    #[test]
++    fn mouse_look_is_off_by_default_and_never_moves_a_host_pad() {
++        let (hub, host) = fake();
++        // Unset VICTORY_MOUSE_LOOK: the host is never asked to hold the mouse.
++        host.lock().unwrap().mouse = Mouse { dx: 20, ..Default::default() };
++        hub.poll();
++        assert!(host.lock().unwrap().looks.iter().all(|&look| !look));
++        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
++        assert_eq!(pad(r), PadState::default());
++        release(r);
++
++        // What the hub does with movement once the host hands it over.
++        let moved = Mouse { dx: 20, dy: 0, left: true, right: false };
++        let none = [None; PADS];
++        hub.state().poll(&hub.devices, none, Vec::new(), moved);
++        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
++        assert_eq!((pad(r).right_x, pad(r).right_trigger), (1.0, 1.0));
++        release(r);
++        // A host pad comes: it reads as it is, and the mouse's stick is dropped.
++        let real = PadState { right_x: -0.25, ..Default::default() };
++        let mut pads = none;
++        pads[0] = Some(real);
++        hub.state().poll(&hub.devices, pads, Vec::new(), moved);
++        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
++        assert_eq!(pad(r), real);
++        release(r);
++        assert_eq!(hub.state().look, Look::default());
++    }
++
+     #[test]
+     fn async_enumeration_waits_for_the_poll_and_unregistering_stops_callbacks() {
+         let (hub, host) = fake();

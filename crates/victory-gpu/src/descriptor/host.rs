@@ -310,6 +310,11 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
+        // (A texture no longer than its first block has no room for one;
+        // the range would start past its end. Fork #1401, 32a8c87d.)
+        if start.saturating_add(HEAD) >= end {
+            return None;
+        }
         self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
     }
 
@@ -3498,6 +3503,9 @@ mod tests {
         spans.note(3, 0x1_6000, 0x1_6000 + 0x5_6000, true);
         assert_eq!(spans.next_start(0x1_0000, 0x1_0000 + 0x5_6000), Some(0x1_6000));
         assert_eq!(spans.next_start(0x1_6000, 0x1_6000 + 0x5_6000), None);
+        // A texture no longer than its first block: no room for one (the
+        // range would have started past its end).
+        assert_eq!(spans.next_start(0x1_0000, 0x1_0000 + HEAD / 2), None);
         assert_eq!(spans.first_viewed(0x1_0000), Some(1));
         assert_eq!(spans.first_viewed(0x1_6000), None);
         assert_eq!(spans.slots_at(0x1_0000), vec![1, 2]);

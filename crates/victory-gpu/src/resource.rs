@@ -2355,10 +2355,15 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
 
 /// The first level a view of title texture `this` may show, if its host
 /// copy is made level by level and some level is held and has memory
-/// (`crate::tiles::Tiled::first_shown`).
+/// (`crate::tiles::Tiled::first_shown`); else, with `VICTORY_PACKED_LEVELS=1`,
+/// the first level a texture holds whose span another texture starts in
+/// (`crate::texture::packed_first`).
 #[cfg(windows)]
 pub(crate) fn first_shown(this: This) -> Option<u32> {
-    host_tiled(this)?.tiled()?.first_shown()
+    match host_tiled(this) {
+        Some(on_demand) => on_demand.tiled()?.first_shown(),
+        None => crate::texture::packed_first(this),
+    }
 }
 
 /// A host copy made without memory of its own (`crate::tiles`), as a
